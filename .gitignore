@@ -1,0 +1,56 @@
+# ───────── 依赖目录 ─────────
+venv/
+**/venv/
+node_modules/
+
+# ───────── 构建产物 ─────────
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+
+# ───────── Python 缓存 ─────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ───────── 日志 ─────────
+*.log
+logs/
+
+# ───────── 环境变量与密钥（仅保留 .env.example）─────────
+.env
+.env.local
+.env.*.local
+
+# ───────── 大模型文件（可重新下载，单文件超 Gitee 100MB 限制）─────────
+backend/models/
+
+# ───────── 知识库：生成的向量索引（可重建）─────────
+backend/data/**/vectors/
+
+# ───────── 知识库：测试用大体积 PDF ─────────
+backend/data/academic_integrity_pdf/
+backend/data/pre_review_pdf/
+
+# ───────── 临时文件 ─────────
+backend/data/temp/
+
+# ───────── 运行时业务数据与用户私有数据（含账号凭据，不入库）─────────
+backend/data/private/
+backend/data/excel/
+backend/data/urban_gov_eval/
+backend/data/public_admin_academic/
+backend/data/users.json
+backend/data/approvals.json
+backend/data/city.json
+
+# ───────── 系统/编辑器杂项 ─────────
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
