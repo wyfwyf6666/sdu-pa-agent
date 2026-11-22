@@ -612,8 +612,10 @@ async def export_report(
                     lines.append(f"  置信度说明：{it['confidence_explanation']}")
                 lines.append(f"  建议：{it.get('suggestion', '-')}")
                 _mlinks = it.get("manual_check_links") or []
-                if _mlinks and it.get("status") not in ("verified", "likely_real"):
-                    lines.append("  一键人工核验：" + " ｜ ".join(f"{l.get('name')}: {l.get('url')}" for l in _mlinks))
+                if _mlinks:
+                    lines.append("  核验链接：" + " ｜ ".join(
+                        f"{l.get('name') or l.get('label') or '核验'}: {l.get('url')}" for l in _mlinks
+                    ))
 
         # Data sources
         ds = result.get("data_sources")
@@ -742,12 +744,43 @@ async def export_report(
                 status = it.get("status", "")
                 status_class = "tag-st-ok" if status == "verified" else ("tag-st-warn" if status in ("likely_real", "likely_real_with_mismatch") else "tag-st-review")
                 mlinks_html = ""
-                _ml = it.get("manual_check_links") or []
-                if _ml and status not in ("verified", "likely_real"):
-                    mlinks_html = "<br>" + " ".join(
-                        f'<a href="{l.get("url","")}" target="_blank" style="display:inline-block;margin:3px 4px 0 0;padding:1px 8px;border:1px solid #8a4f00;border-radius:10px;color:#8a4f00;font-size:10px;text-decoration:none;">{l.get("name","")}</a>'
-                        for l in _ml
+                _chips = []
+                _seen_url = set()
+                # 检索结果页（非文献详情页）特征：无法直达某一篇，需在列表中定位核对，用琥珀色
+                _SEARCH_MARKERS = ("articlelist", "/search.html", "/doSearch",
+                                   "xueshu.baidu", "scholar.google", "cnki.net",
+                                   "wanfangdata", "cqvip.com")
+
+                def _chip_html(_name: str, _url: str, _is_search: bool) -> str:
+                    _c = "#8a4f00" if _is_search else "#047857"
+                    _bg = "#fef7eb" if _is_search else "#ecfdf5"
+                    return (
+                        f'<a href="{_url}" target="_blank" style="display:inline-block;margin:3px 4px 0 0;padding:1px 8px;'
+                        f'border:1px solid {_c};border-radius:10px;color:{_c};font-size:10px;text-decoration:none;'
+                        f'background:{_bg};">{_name}</a>'
                     )
+
+                # 1) 后端实际命中的来源（matched_sources）：文献详情页标绿、站内检索页标琥珀
+                for _ms in (it.get("matched_sources") or [])[:3]:
+                    _mu = _ms.get("url") or ""
+                    if not _mu or _mu in _seen_url:
+                        continue
+                    _seen_url.add(_mu)
+                    _is_s = any(_k in _mu for _k in _SEARCH_MARKERS)
+                    _chips.append(_chip_html(
+                        f"{_ms.get('provider') or '来源'}{'检索' if _is_s else '原文'}", _mu, _is_s))
+                # 2) 人工核验链接
+                _ml = it.get("manual_check_links") or []
+                for l in _ml:
+                    _lname = l.get("name") or l.get("label") or "核验"
+                    _lurl = l.get("url", "")
+                    if not _lurl or _lurl in _seen_url:
+                        continue
+                    _seen_url.add(_lurl)
+                    _is_direct = ("原文" in _lname or "doi.org" in _lurl)
+                    _chips.append(_chip_html(_lname, _lurl, not _is_direct))
+                if _chips:
+                    mlinks_html = "<br>" + " ".join(_chips)
                 provider_detail = ""
                 trace = it.get("provider_trace") or []
                 if trace:

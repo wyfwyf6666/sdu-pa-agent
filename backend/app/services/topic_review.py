@@ -161,23 +161,19 @@ class TopicReviewService:
         except Exception as exc:  # 英文搜索失败不阻塞整体流程
             LOGGER.warning("OpenAlex keyword search failed: %s", exc)
 
-        # 2.2 中文文献（Serper 站内检索，多关键词合并）
-        if self.serper_key:
-            try:
-                zh_results = await asyncio_to_thread(
-                    self._serper_keyword_search, zh_keywords, zh_limit
-                )
-                papers.extend(zh_results)
-            except Exception as exc:
-                LOGGER.warning("Serper Chinese search failed: %s", exc)
-
-        # 2.2.1 中文文献作者补全（Serper 结果不带作者字段，用 LLM 从摘要片段提取）
-        zh_no_author = [p for p in papers if p.get("language") == "zh" and not p.get("authors")]
-        if zh_no_author:
-            try:
-                await self._fill_zh_authors(zh_no_author)
-            except Exception as exc:
-                LOGGER.warning("Chinese authors fill failed: %s", exc)
+        # 2.2 中文文献：调用公共管理学术服务的「官方库主题检索」——
+        #     NCPSSD（国家哲社）/ 文津（国家图书馆）/ NSTL（科技，限流即跳过），
+        #     免费、无需 Serper；结果已带作者，故不再做 Serper 结果的作者补全。
+        try:
+            from backend.app.services.public_admin_academic_service import (
+                public_admin_academic_service as paas,
+            )
+            zh_results = await asyncio_to_thread(
+                paas.search_related_chinese, zh_keywords, zh_limit
+            )
+            papers.extend(zh_results)
+        except Exception as exc:
+            LOGGER.warning("Chinese related search failed: %s", exc)
 
         # 去重（按标题归一化）
         seen: set = set()

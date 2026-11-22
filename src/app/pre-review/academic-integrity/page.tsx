@@ -37,6 +37,11 @@ const { Title, Text, Paragraph } = Typography
 const { TextArea } = Input
 const API_BASE = "/api/v1"
 
+// 检索结果页（非文献详情页）：如 NCPSSD 的 articlelist、NSTL 的 search.html，
+// 无法直达某一篇、需在列表中定位核对，按人工核验样式展示（琥珀色“检索”）。
+const isSearchResultUrl = (u?: string) =>
+  /articlelist|\/search\.html|\/doSearch|xueshu\.baidu|scholar\.google|google\.com\/scholar|cnki\.net|wanfangdata|cqvip\.com/i.test(u || "")
+
 interface MatchedSource {
   title?: string; url?: string; source_type?: string; similarity?: number
   snippet?: string; provider?: string; matched_title?: string; matched_doi?: string; score?: number
@@ -449,7 +454,8 @@ function ReferencesPanel({ refs }: { refs: ReferenceResult }) {
             const meta = REF_STATUS_META[it.status] || REF_STATUS_META.parse_failed
             const p = it.parsed || {} as any
             const matched = it.matched_sources?.[0]
-            const providers = (it.provider_trace || []).filter((t) => t.called).map((t) => t.provider)
+            const matchedSearch = isSearchResultUrl(matched?.url)
+            const providers = [...new Set((it.provider_trace || []).filter((t) => t.called).map((t) => t.provider))]
             return (
               <div key={it.index} style={{ border: "1px solid #e5e7eb", borderRadius: 10, overflow: "hidden" }}>
                 <div style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "12px 14px", background: "#fafafa" }}>
@@ -479,25 +485,74 @@ function ReferencesPanel({ refs }: { refs: ReferenceResult }) {
                     <ConfBar label="综合置信度" value={it.final_confidence} />
                   </div>
                   {matched && (
-                    <div style={{ fontSize: 12, color: "#065f46", marginBottom: 6 }}>
-                      <b>匹配来源：</b>{matched.provider || matched.source_type || "开放数据库"}{matched.matched_title || matched.title ? ` — ${matched.matched_title || matched.title}` : ""}
+                    <div style={{ fontSize: 12, color: matchedSearch ? "#8a4f00" : "#065f46", marginBottom: 6 }}>
+                      <b>匹配来源：</b>
+                      {matched.url ? (
+                        <a href={matched.url} target="_blank" rel="noreferrer" style={{ color: matchedSearch ? "#9a5c00" : "#047857", textDecoration: "underline" }}>
+                          {matched.provider || matched.source_type || "开放数据库"}{matched.matched_title || matched.title ? ` — ${matched.matched_title || matched.title}` : ""}{matchedSearch ? "（点击站内检索核对）" : ""}
+                        </a>
+                      ) : (
+                        <>{matched.provider || matched.source_type || "开放数据库"}{matched.matched_title || matched.title ? ` — ${matched.matched_title || matched.title}` : ""}</>
+                      )}
                       {providers.length > 0 && <Text type="secondary">（已检索：{providers.join("、")}）</Text>}
                     </div>
                   )}
                   {it.mismatch_fields?.length > 0 && <div style={{ fontSize: 12, color: "#b45309", marginBottom: 6 }}><b>字段不一致：</b>{it.mismatch_fields.join("、")}</div>}
                   {it.risk_reason && <div style={{ fontSize: 12.5, marginBottom: 4 }}><b style={{ color: "#b91c1c" }}>核验说明：</b>{it.risk_reason}</div>}
                   {it.suggestion && <div style={{ fontSize: 12.5, marginBottom: 6 }}><b style={{ color: "#065f46" }}>处理建议：</b>{it.suggestion}</div>}
-                  {!["verified", "likely_real"].includes(it.status) && (it.manual_check_links?.length ?? 0) > 0 && (
-                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
-                      <Text type="secondary" style={{ fontSize: 12 }}>一键人工核验：</Text>
-                      {it.manual_check_links?.map((lk) => (
-                        <a key={lk.name} href={lk.url} target="_blank" rel="noreferrer"
-                          style={{ fontSize: 12, padding: "2px 10px", borderRadius: 12, border: "1px solid #7A1014", color: "#7A1014", background: "#fff", whiteSpace: "nowrap" }}>
+                  {(() => {
+                    const seenUrls = new Set<string>()
+                    const links: { name: string; url: string; kind: string }[] = []
+                    const push = (rawName: string, u?: string) => {
+                      const url = (u || "").trim()
+                      if (!url || seenUrls.has(url)) return
+                      seenUrls.add(url)
+                      const nm = rawName || "核验"
+                      const isSearch = isSearchResultUrl(url) || !/原文/.test(nm)
+                      const name = isSearch ? nm.replace(/原文/g, "检索") : nm
+                      links.push({ name, url, kind: isSearch ? "search" : "direct" })
+                    }
+                    // manual_check_links 已包含：命中的原文链接（按 score 排序置顶）+ 人工检索链接
+                    ;(it.manual_check_links || []).forEach((l) =>
+                      push(l.name || l.label || "", l.url))
+                    // 兜底：manual_check_links 为空时再从 matched_sources 取
+                    if (links.length === 0) {
+                      ;(it.matched_sources || [])
+                        .slice()
+                        .sort((a, b) => (b.score || 0) - (a.score || 0))
+                        .forEach((s) => push(`${s.provider || "来源"}原文`, s.url))
+                    }
+                    const directLinks = links.filter((l) => l.kind === "direct")
+                    const searchLinks = links.filter((l) => l.kind === "search").slice(0, 6)
+                    if (directLinks.length === 0 && searchLinks.length === 0) return null
+                    const chipStyle = (kind: string): React.CSSProperties =>
+                      kind === "direct"
+                        ? { border: "1px solid #047857", color: "#047857" }
+                        : { border: "1px solid #c9962b", color: "#9a5c00" }
+                    const renderChips = (list: typeof links) =>
+                      list.map((lk) => (
+                        <a key={`${lk.kind}-${lk.url}`} href={lk.url} target="_blank" rel="noreferrer"
+                          style={{ fontSize: 12, padding: "2px 10px", borderRadius: 12, ...chipStyle(lk.kind), background: "#fff", whiteSpace: "nowrap" }}>
                           {lk.name}
                         </a>
-                      ))}
-                    </div>
-                  )}
+                      ))
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                        {directLinks.length > 0 && (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>原文直达：</Text>
+                            {renderChips(directLinks)}
+                          </span>
+                        )}
+                        {searchLinks.length > 0 && (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>{directLinks.length ? "其他核验：" : "一键人工核验："}</Text>
+                            {renderChips(searchLinks)}
+                          </span>
+                        )}
+                      </div>
+                    )
+                  })()}
                 </div>
               </div>
             )

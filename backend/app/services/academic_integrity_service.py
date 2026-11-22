@@ -75,6 +75,8 @@ class AcademicIntegrityService:
 
         def _run():
             nonlocal text
+            page_texts: List[str] = []
+            extract_method = ""
             try:
                 task.status = TaskStatus.RUNNING
 
@@ -93,6 +95,8 @@ class AcademicIntegrityService:
                         task.progress = 0.02
                         extracted = extract_pdf_text(pdf_path, progress_cb=_ocr_progress)
                         text = extracted.get("text", "") or ""
+                        page_texts = extracted.get("page_texts", []) or []
+                        extract_method = extracted.get("method", "")
                         task.original_text = text
                         pdf_extract_meta.update({
                             "method": extracted.get("method"),
@@ -198,6 +202,13 @@ class AcademicIntegrityService:
                         }
                     task.progress = 0.60
 
+                # 为每条参考文献定位 PDF 页码（供前端点击跳转到原文）
+                if references_result is not None and page_texts:
+                    try:
+                        self._attach_reference_pages(references_result, page_texts, extract_method)
+                    except Exception as pex:
+                        LOGGER.warning("attach reference pages skipped: %s", pex)
+
                 # Step 4: 数据来源分析
                 data_sources_result = None
                 global_positive_evidence: List[str] = []
@@ -260,6 +271,54 @@ class AcademicIntegrityService:
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
+
+    def _attach_reference_pages(
+        self,
+        references_result: Dict[str, Any],
+        page_texts: List[str],
+        method: str,
+    ) -> None:
+        """把每条参考文献的 PDF 页码写入 references_result.items。"""
+        import re as _re
+        from backend.app.services.reference_auth_service import (
+            parse_reference,
+            extract_rapidocr_entries_with_pages,
+            locate_numbered_reference_pages,
+        )
+
+        def title_key(t: str) -> str:
+            return _re.sub(r"[\s\W_]+", "", t or "")[:12]
+
+        title_page: Dict[str, int] = {}
+        pos_pages: List[int] = []
+        num_map: Dict[int, int] = {}
+
+        if method == "ocr":
+            ents, epgs = extract_rapidocr_entries_with_pages(page_texts)
+            for e, pg in zip(ents, epgs):
+                p = parse_reference(e)
+                key = title_key(p.get("title", ""))
+                if key and pg:
+                    title_page.setdefault(key, pg)
+                pos_pages.append(pg)
+        else:
+            num_map = locate_numbered_reference_pages(page_texts)
+
+        items = references_result.get("items", []) or []
+        for i, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                continue
+            page = None
+            key = title_key((item.get("parsed") or {}).get("title", ""))
+            if key:
+                page = title_page.get(key)
+            if not page:
+                if method == "ocr" and i - 1 < len(pos_pages):
+                    page = pos_pages[i - 1]
+                else:
+                    page = num_map.get(i)
+            if page and page > 0:
+                item["page"] = page
 
     def _build_overall_result(
         self,

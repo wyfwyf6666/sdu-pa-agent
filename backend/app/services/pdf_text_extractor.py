@@ -217,4 +217,11 @@ def extract_pdf_text(
     }
     if len(text.strip()) < 50:
         method = "failed"
-    return {"text": text, "method": method, "pages": n_pages, "ocr_pages": ocr_pages, "quality": quality}
+    return {
+        "text": text,
+        "method": method,
+        "pages": n_pages,
+        "ocr_pages": ocr_pages,
+        "quality": quality,
+        "page_texts": page_texts,
+    }

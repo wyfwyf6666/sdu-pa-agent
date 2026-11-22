@@ -58,4 +58,4 @@ include_router_safely("backend.app.routers.topic_review", "topic_review")
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
-    uvicorn.run("backend.app.main:app", host="127.0.0.1", port=8890, reload=False)
+    uvicorn.run("backend.app.main:app", host="0.0.0.0", port=18890, reload=False)

@@ -16,7 +16,7 @@ https.globalAgent = new https.Agent(keepAliveAgentOptions)
 
 const dev = process.env.NODE_ENV !== 'production'
 const hostname = 'localhost'
-const port = 3000
+const port = 13000
 
 const app = next({ dev, hostname, port })
 const handle = app.getRequestHandler()
@@ -30,7 +30,7 @@ app.prepare().then(() => {
       // 代理所有 /api 请求到后端，并设置长超时
       if (pathname.startsWith('/api/')) {
         const apiProxy = createProxyMiddleware({
-          target: 'http://localhost:8890',
+          target: 'http://localhost:18890',
           changeOrigin: true,
           timeout: TEN_MINUTES_MS, 
           proxyTimeout: TEN_MINUTES_MS, 

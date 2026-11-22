@@ -47,7 +47,7 @@ export default function Sidebar() {
       {/* Menu */}
       <nav className="flex-1 px-3 py-4 space-y-0.5">
         {menuItems.map((item) => {
-          const isActive = pathname === item.href || (pathname?.startsWith(item.href + '/') ?? false)
+          const isActive = pathname === item.href || pathname.startsWith(item.href + '/')
           const Icon = item.icon
 
           return (

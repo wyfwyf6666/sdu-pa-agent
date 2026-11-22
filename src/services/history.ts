@@ -25,6 +25,6 @@ interface ListParams {
 }
 
 export async function fetchHistory(params: ListParams = {}): Promise<HistoryItem[]> {
-  const res = await axios.get<HistoryItem[]>(`${API_BASE_URL}/history`, { params });
+  const res = await axios.get<HistoryItem[]>(`${API_BASE_URL}/api/v1/history`, { params });
   return res.data;
 }

@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { Search, Lightbulb, BookOpen, Loader2, Link2, FileText, MapPin } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 
-const SUGGESTIONS = ['协同治理', '政策扩散', '多源流框架', '街头官僚', '元治理', '数字政府', '城市更新', '公众参与阶梯']
+const SUGGESTIONS = ['协同治理', '政策扩散', '多源流框架', '新公共管理', '元治理', '数字政府', '城市更新', '公众参与阶梯']
 
 interface ConceptData {
   definition: string
