@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import MainLayout from '@/components/layout/MainLayout'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -16,6 +16,7 @@ import {
   Search,
   Sparkles,
   RefreshCw,
+  MessageCircle,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -37,8 +38,11 @@ type Result = {
   suggestion: string
   review: string
   papers: Paper[]
+  session_id: string
   stats: { total: number; en: number; zh: number }
 }
+
+type ChatMessage = { role: 'user' | 'assistant'; content: string }
 
 type Phase = 'input' | 'loading' | 'result' | 'error'
 
@@ -56,6 +60,16 @@ export default function TopicReviewPage() {
   const [result, setResult] = useState<Result | null>(null)
   const [errorMsg, setErrorMsg] = useState('')
   const [exporting, setExporting] = useState(false)
+
+  // 多轮对话：围绕本次结果持续讨论
+  const [chatInput, setChatInput] = useState('')
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [chatSending, setChatSending] = useState(false)
+  const chatEndRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
 
   const runGenerate = async () => {
     if (!topic.trim() || phase === 'loading') return
@@ -117,6 +131,31 @@ export default function TopicReviewPage() {
     setResult(null)
     setErrorMsg('')
     setTopic('')
+    setMessages([])
+    setChatInput('')
+  }
+
+  const sendChat = async () => {
+    const text = chatInput.trim()
+    if (!text || chatSending || !result?.session_id) return
+    setChatInput('')
+    setMessages((m) => [...m, { role: 'user', content: text }])
+    setChatSending(true)
+    try {
+      const res = await fetch('/api/v1/topic-review/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: result.session_id, message: text }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.detail || `请求失败（${res.status}）`)
+      setMessages((m) => [...m, { role: 'assistant', content: data.reply }])
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setMessages((m) => [...m, { role: 'assistant', content: `⚠️ ${msg}` }])
+    } finally {
+      setChatSending(false)
+    }
   }
 
   const enPapers = result?.papers.filter((p) => p.language === 'en') ?? []
@@ -273,6 +312,71 @@ export default function TopicReviewPage() {
               </div>
               <div className="prose prose-sm max-w-none text-gray-700">
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{result.review}</ReactMarkdown>
+              </div>
+            </div>
+
+            {/* 多轮讨论：围绕本次结果继续追问 */}
+            <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-5 mt-5">
+              <div className="flex items-center gap-2 mb-1">
+                <MessageCircle className="w-4 h-4 text-[#7A1014]" />
+                <h2 className="text-base font-semibold text-gray-900">四、继续讨论</h2>
+              </div>
+              <p className="text-xs text-gray-400 mb-3">
+                围绕本次选题、文献和综述持续追问，智能体会结合上下文回答（保留最近 10 轮对话）
+              </p>
+
+              <div className="space-y-3 max-h-96 overflow-y-auto pr-1">
+                {messages.length === 0 && (
+                  <div className="rounded-lg bg-gray-50 border border-gray-200 p-3 text-xs text-gray-500">
+                    试试这样问：这个选题怎么细化研究问题？综述的哪部分需要加强？某篇文献值得精读吗？下一步研究怎么推进？
+                  </div>
+                )}
+                {messages.map((m, i) => (
+                  <div key={i} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                    <div
+                      className={`max-w-[85%] rounded-lg px-3 py-2 text-sm ${
+                        m.role === 'user'
+                          ? 'bg-[#7A1014] text-white'
+                          : 'bg-gray-100 text-gray-800'
+                      }`}
+                    >
+                      {m.role === 'user' ? (
+                        m.content
+                      ) : (
+                        <div className="prose prose-sm max-w-none">
+                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {chatSending && (
+                  <div className="flex justify-start">
+                    <div className="rounded-lg px-3 py-2 bg-gray-100 text-gray-500 text-sm flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      正在思考…
+                    </div>
+                  </div>
+                )}
+                <div ref={chatEndRef} />
+              </div>
+
+              <div className="flex gap-2 mt-3">
+                <input
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), sendChat())}
+                  placeholder="输入你的追问，回车发送…"
+                  className="flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#7A1014]/30 focus:border-[#7A1014]"
+                />
+                <button
+                  onClick={sendChat}
+                  disabled={!chatInput.trim() || chatSending}
+                  className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#7A1014] rounded-lg hover:bg-[#8f1419] disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Send className="w-4 h-4" />
+                  发送
+                </button>
               </div>
             </div>
           </motion.div>

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
@@ -78,6 +79,73 @@ class TopicReviewService:
         self.model = os.getenv("GENERAL_MODEL_NAME", "deepseek-chat")
         self.openalex = OpenAlexClient()
         self.serper_key = os.getenv("SERPER_API_KEY", "")
+        # 会话管理：session_id -> 对话消息列表（含带上下文的 system 消息）
+        # 与 chat_service 一致：单机内存态，重启即清空，历史裁剪到最近 10 轮
+        self._sessions: Dict[str, List[Dict[str, str]]] = {}
+
+    # =========================================================================
+    # 多轮对话：围绕本次生成结果持续讨论
+    # =========================================================================
+    MAX_HISTORY_ROUNDS = 10  # 对话历史裁剪阈值（轮）
+
+    def start_session(
+        self,
+        topic: str,
+        suggestion: str,
+        review: str,
+        papers: List[Dict[str, Any]],
+    ) -> str:
+        """生成完成后建立会话，把结果摘要注入 system 上下文，返回 session_id。
+
+        上下文设计：主题 + 建议摘要 + 文献清单（标题/作者/年份，控 token）+ 综述摘要，
+        让用户后续追问时可以引用"本次检索到的文献"和"已生成的综述"。
+        """
+        session_id = uuid.uuid4().hex[:12]
+        paper_lines = []
+        for i, p in enumerate(papers[:20], 1):
+            authors = "、".join((p.get("authors") or [])[:3])
+            year = p.get("year")
+            year_txt = f"，{year}" if year else ""
+            paper_lines.append(
+                f"{i}. {p.get('title','')}（{authors or '作者未知'}"
+                f"{year_txt}，{p.get('journal') or p.get('source','')}）"
+            )
+        en_cnt = sum(1 for p in papers if p.get("language") == "en")
+        zh_cnt = sum(1 for p in papers if p.get("language") == "zh")
+        system_prompt = (
+            "你是一位公共管理学科的研究生导师和学术顾问。用户已完成一次选题分析，"
+            "以下是本次分析结果，用户将围绕它继续提问：\n"
+            f"【选题】{topic}\n"
+            f"【选题建议摘要】{_truncate(suggestion, 800)}\n"
+            f"【检索文献】共 {len(papers)} 篇（英文 {en_cnt}，中文 {zh_cnt}）：\n"
+            + "\n".join(paper_lines) + "\n"
+            f"【文献综述摘要】{_truncate(review, 1000)}\n"
+            "要求：基于以上上下文回答追问，用中文，专业、具体、可操作，"
+            "Markdown 格式，控制在 500 字以内；用户要求展开时可适度加长。"
+        )
+        self._sessions[session_id] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "assistant", "content":
+             "本次选题分析已完成（建议、文献、综述见上方页面展示）。"
+             "你可以继续问我，比如：如何细化研究问题、某篇文献怎么看、综述怎么改进、下一步怎么推进。"},
+        ]
+        return session_id
+
+    async def chat(self, session_id: str, message: str) -> str:
+        """带历史的多轮对话：追加用户消息 -> 调 LLM -> 追加回复 -> 超阈值裁剪。"""
+        history = self._sessions.get(session_id)
+        if history is None:
+            raise ValueError("会话不存在或已过期，请重新生成选题分析后再讨论。")
+
+        history.append({"role": "user", "content": message})
+        reply = await self._chat_with_history(history)
+        history.append({"role": "assistant", "content": reply})
+
+        # 裁剪：system(1) + 开场白(1) + 最近 10 轮（每轮 2 条）
+        max_messages = 2 + self.MAX_HISTORY_ROUNDS * 2
+        if len(history) > max_messages:
+            self._sessions[session_id] = history[:2] + history[-(max_messages - 2):]
+        return reply
 
     # =========================================================================
     # 1. 选题建议
@@ -494,6 +562,21 @@ class TopicReviewService:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    async def _chat_with_history(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: int = 1500,
+    ) -> str:
+        """带完整对话历史的 LLM 调用（多轮讨论用）。"""
+        resp = await self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
         )
