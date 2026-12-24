@@ -18,9 +18,10 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from backend.app.services.document import document_service
+from backend.app.services.knowledge_group import knowledge_group_service
 from backend.app.services.tagging import tagging_service
 from backend.app.dependencies.auth import get_current_admin_user, get_optional_user
-from backend.app.models.user import User
+from backend.app.models.user import User, UserRole
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -69,16 +70,66 @@ def get_metadata_file(library_type: str = "public") -> Path:
         return PUBLIC_METADATA_FILE  # 默认公共库
 
 
+def _validate_group_id(group_id: str) -> str:
+    if not group_id or not re.fullmatch(r"[A-Za-z0-9_-]+", group_id):
+        raise ValueError("非法的知识组ID")
+    return group_id
+
+
 def get_upload_dir(library_type: str = "public", knowledge_group_id: Optional[str] = None) -> Path:
     """根据库类型和知识组ID获取上传目录"""
     if library_type == "public":
         return PUBLIC_UPLOAD_DIR
     elif library_type == "private" and knowledge_group_id:
-        upload_dir = PRIVATE_ROOT / knowledge_group_id / "documents"
+        safe_group_id = _validate_group_id(knowledge_group_id)
+        private_root_resolved = PRIVATE_ROOT.resolve()
+        upload_dir = (private_root_resolved / safe_group_id / "documents").resolve()
+        if not upload_dir.is_relative_to(private_root_resolved):
+            raise ValueError("非法的知识组路径")
         upload_dir.mkdir(parents=True, exist_ok=True)
         return upload_dir
     else:
         raise ValueError("私人库必须指定knowledge_group_id")
+
+
+def _assert_private_record_access(record: Dict[str, Any], current_user: Optional[User]) -> None:
+    if not current_user:
+        raise HTTPException(status_code=401, detail="访问私人库需要登录")
+    if current_user.role == UserRole.ADMIN:
+        return
+    group_id = record.get("knowledge_group_id")
+    if not group_id or not knowledge_group_service.check_group_access(
+        group_id, current_user.user_id, current_user.role.value
+    ):
+        raise HTTPException(status_code=403, detail="无权访问该知识组文档")
+
+
+def _filter_private_metadata_for_user(
+    metadata: Dict[str, Dict[str, Any]],
+    current_user: User,
+    knowledge_group_id: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    if knowledge_group_id:
+        if not knowledge_group_service.check_group_access(
+            knowledge_group_id, current_user.user_id, current_user.role.value
+        ):
+            raise HTTPException(status_code=403, detail="无权访问该知识组")
+        return {
+            k: v for k, v in metadata.items()
+            if v.get("knowledge_group_id") == knowledge_group_id
+        }
+    if current_user.role == UserRole.ADMIN:
+        return metadata
+    allowed_ids = {
+        g["id"]
+        for g in knowledge_group_service.list_groups(
+            current_user.user_id, current_user.role.value
+        )
+    }
+    return {
+        k: v for k, v in metadata.items()
+        if v.get("knowledge_group_id") in allowed_ids
+    }
 
 
 def load_metadata(library_type: str = "public") -> Dict[str, Dict[str, Any]]:
@@ -234,7 +285,13 @@ def parse_tags_value(value: Any) -> List[str]:
 
 
 def sanitize_filename(name: str) -> str:
-    return Path(name).name
+    if not name:
+        return ""
+    normalized = name.replace("\\", "/")
+    safe_name = Path(normalized).name
+    if safe_name in {"", ".", ".."}:
+        return ""
+    return safe_name
 
 
 def _fallback_vector_paths(filename: str) -> tuple[Path, Path]:
@@ -305,20 +362,32 @@ def resolve_document_path(record: Dict[str, Any], library_type: Optional[str] = 
 
     base_dirs: List[Path] = []
     if lib_type == "public":
+        allowed_root = PUBLIC_UPLOAD_DIR.resolve()
         base_dirs.append(PUBLIC_UPLOAD_DIR)
     else:
         group_id = record.get("knowledge_group_id")
-        if group_id:
-            base_dirs.append(PRIVATE_ROOT / group_id / "documents")
+        if not group_id:
+            raise FileNotFoundError("文件内容不存在")
+        try:
+            safe_group_id = _validate_group_id(str(group_id))
+        except ValueError as exc:
+            raise FileNotFoundError("文件内容不存在") from exc
+        allowed_root = (PRIVATE_ROOT / safe_group_id / "documents").resolve()
+        if not allowed_root.is_relative_to(PRIVATE_ROOT.resolve()):
+            raise FileNotFoundError("文件内容不存在")
+        base_dirs.append(allowed_root)
 
     for base_dir in base_dirs:
         for filename in normalized_names:
             add_candidate(base_dir / filename)
 
     for candidate in candidate_paths:
-        if candidate.exists():
-            record["path"] = str(candidate)
-            return candidate
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(allowed_root):
+            continue
+        if resolved.exists() and resolved.is_file():
+            record["path"] = str(resolved)
+            return resolved
 
     raise FileNotFoundError("文件内容不存在")
 
@@ -395,12 +464,12 @@ async def upload_documents(
     logger.info(f"上传请求 - library_type: {library_type}, knowledge_group_id: {knowledge_group_id}")
     logger.info(f"当前用户: {current_user.username if current_user else 'None'}, 角色: {current_user.role if current_user else 'None'}")
 
-    # 权限检查：公共库需要登录
+    # 权限检查：公共库需要管理员权限
     if library_type == "public":
-        if not current_user:
+        if not current_user or current_user.role != UserRole.ADMIN:
             raise HTTPException(
                 status_code=403,
-                detail="请先登录后上传文档"
+                detail="只有管理员可以上传公共库文档"
             )
     # 私人库需要登录
     elif library_type == "private":
@@ -417,7 +486,6 @@ async def upload_documents(
 
     # 如果是私人库，验证用户是否有权限访问该知识组
     if library_type == "private" and knowledge_group_id:
-        from backend.app.services.knowledge_group import knowledge_group_service
         if not knowledge_group_service.check_group_access(
             knowledge_group_id, current_user.user_id, current_user.role.value
         ):
@@ -477,7 +545,9 @@ async def upload_documents(
         document_title = str(meta_info.get("title") or Path(original_filename).stem)
 
         content = await upload.read()
-        file_path = upload_dir / original_filename
+        file_path = (upload_dir / original_filename).resolve()
+        if not file_path.is_relative_to(upload_dir.resolve()):
+            raise HTTPException(status_code=400, detail="非法文件名")
         with open(file_path, "wb") as dest:
             dest.write(content)
 
@@ -605,34 +675,19 @@ async def list_documents(
     if library_type is None:
         library_type = "public"
 
-    # 如果是私人库，需要验证权限
+    # 如果是私人库，需要验证权限并按用户归属过滤
+    metadata = load_metadata(library_type)
     if library_type == "private":
         if not current_user:
             raise HTTPException(
                 status_code=401,
                 detail="访问私人库需要登录"
             )
+        metadata = _filter_private_metadata_for_user(
+            metadata, current_user, knowledge_group_id
+        )
 
-        # 如果指定了knowledge_group_id，验证用户是否有权限访问该知识组
-        if knowledge_group_id:
-            from backend.app.services.knowledge_group import knowledge_group_service
-            if not knowledge_group_service.check_group_access(
-                knowledge_group_id, current_user.user_id, current_user.role.value
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail="无权访问该知识组"
-                )
-
-    metadata = load_metadata(library_type)
     documents = list(metadata.values())
-
-    # 如果是私人库且指定了knowledge_group_id，进一步过滤
-    if library_type == "private" and knowledge_group_id:
-        documents = [
-            doc for doc in documents
-            if doc.get("knowledge_group_id") == knowledge_group_id
-        ]
 
     if category:
         documents = [doc for doc in documents if doc.get("category") == category]
@@ -651,12 +706,20 @@ async def list_documents(
 @router.get("/documents/categories")
 async def get_categories(
     library_type: Optional[str] = Query("public", description="库类型: public 或 private"),
+    knowledge_group_id: Optional[str] = Query(None, description="知识组ID（私人库时使用）"),
+    current_user: Optional[User] = Depends(get_optional_user),
 ) -> Dict[str, Any]:
     """
     返回所有可用分类，始终包含默认分类。
     支持按库类型过滤。
     """
-    metadata = load_metadata(library_type)
+    metadata = load_metadata(library_type or "public")
+    if library_type == "private":
+        if not current_user:
+            raise HTTPException(status_code=401, detail="访问私人库需要登录")
+        metadata = _filter_private_metadata_for_user(
+            metadata, current_user, knowledge_group_id
+        )
     categories = set(ALLOWED_CATEGORIES)
     categories.update(doc.get("category") for doc in metadata.values() if doc.get("category"))
     return {"status": "success", "data": sorted(categories)}
@@ -665,12 +728,20 @@ async def get_categories(
 @router.get("/documents/tags")
 async def get_tags(
     library_type: Optional[str] = Query("public", description="库类型: public 或 private"),
+    knowledge_group_id: Optional[str] = Query(None, description="知识组ID（私人库时使用）"),
+    current_user: Optional[User] = Depends(get_optional_user),
 ) -> Dict[str, Any]:
     """
     返回知识库中出现过的全部标签。
     支持按库类型过滤。
     """
-    metadata = load_metadata(library_type)
+    metadata = load_metadata(library_type or "public")
+    if library_type == "private":
+        if not current_user:
+            raise HTTPException(status_code=401, detail="访问私人库需要登录")
+        metadata = _filter_private_metadata_for_user(
+            metadata, current_user, knowledge_group_id
+        )
     tags = collect_existing_tags(metadata)
     return {"status": "success", "data": tags}
 
@@ -680,14 +751,26 @@ async def preview_document(
     filename: str,
     max_chars: int = Query(800, ge=100, le=4000),
     library_type: Optional[str] = Query("public", description="库类型: public 或 private"),
+    current_user: Optional[User] = Depends(get_optional_user),
 ) -> Dict[str, Any]:
-    metadata = load_metadata(library_type)
-    record = metadata.get(filename)
+    lib_type = library_type or "public"
+    if lib_type == "private" and not current_user:
+        raise HTTPException(status_code=401, detail="访问私人库需要登录")
+
+    safe_name = sanitize_filename(filename)
+    if not safe_name or safe_name != filename.replace("\\", "/"):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    metadata = load_metadata(lib_type)
+    record = metadata.get(safe_name)
     if not record:
         raise HTTPException(status_code=404, detail="文件不存在")
 
+    if lib_type == "private":
+        _assert_private_record_access(record, current_user)
+
     try:
-        file_path = resolve_document_path(record, library_type)
+        file_path = resolve_document_path(record, lib_type)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="文件内容不存在")
 
@@ -695,7 +778,7 @@ async def preview_document(
     return {
         "status": "success",
         "data": {
-            "filename": filename,
+            "filename": safe_name,
             "title": record.get("title"),
             "preview": preview_text,
         },
@@ -706,14 +789,26 @@ async def preview_document(
 async def download_document(
     filename: str,
     library_type: Optional[str] = Query("public", description="库类型: public 或 private"),
+    current_user: Optional[User] = Depends(get_optional_user),
 ) -> FileResponse:
-    metadata = load_metadata(library_type)
-    record = metadata.get(filename)
+    lib_type = library_type or "public"
+    if lib_type == "private" and not current_user:
+        raise HTTPException(status_code=401, detail="访问私人库需要登录")
+
+    safe_name = sanitize_filename(filename)
+    if not safe_name or safe_name != filename.replace("\\", "/"):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    metadata = load_metadata(lib_type)
+    record = metadata.get(safe_name)
     if not record:
         raise HTTPException(status_code=404, detail="文件不存在")
 
+    if lib_type == "private":
+        _assert_private_record_access(record, current_user)
+
     try:
-        file_path = resolve_document_path(record, library_type)
+        file_path = resolve_document_path(record, lib_type)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="文件内容不存在")
 
@@ -763,24 +858,33 @@ async def update_document(
     - 公共库：需要管理员权限
     - 私人库：需要登录
     """
-    # 权限检查
-    if library_type == "public":
-        if not current_user or current_user.role != "admin":
+    lib_type = library_type or "public"
+    if lib_type == "public":
+        if not current_user or current_user.role != UserRole.ADMIN:
             raise HTTPException(
                 status_code=403,
                 detail="只有管理员可以修改公共库文档"
             )
-    elif library_type == "private":
+    elif lib_type == "private":
         if not current_user:
             raise HTTPException(
                 status_code=401,
                 detail="请先登录后修改私人库文档"
             )
 
-    metadata = load_metadata(library_type)
-    record = metadata.get(filename)
+    safe_name = sanitize_filename(filename)
+    if not safe_name or safe_name != filename.replace("\\", "/"):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    metadata = load_metadata(lib_type)
+    record = metadata.get(safe_name)
     if not record:
         raise HTTPException(status_code=404, detail="文件不存在")
+
+    if lib_type == "private":
+        _assert_private_record_access(record, current_user)
+
+    filename = safe_name
 
     if payload.title is not None:
         record["title"] = payload.title.strip() or record.get("title")
@@ -852,24 +956,33 @@ async def delete_document(
     - 公共库：需要管理员权限
     - 私人库：需要登录
     """
-    # 权限检查
-    if library_type == "public":
-        if not current_user or current_user.role != "admin":
+    lib_type = library_type or "public"
+    if lib_type == "public":
+        if not current_user or current_user.role != UserRole.ADMIN:
             raise HTTPException(
                 status_code=403,
                 detail="只有管理员可以删除公共库文档"
             )
-    elif library_type == "private":
+    elif lib_type == "private":
         if not current_user:
             raise HTTPException(
                 status_code=401,
                 detail="请先登录后删除私人库文档"
             )
 
-    metadata = load_metadata(library_type)
-    record = metadata.get(filename)
+    safe_name = sanitize_filename(filename)
+    if not safe_name or safe_name != filename.replace("\\", "/"):
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    metadata = load_metadata(lib_type)
+    record = metadata.get(safe_name)
     if not record:
         raise HTTPException(status_code=404, detail="文件不存在")
+
+    if lib_type == "private":
+        _assert_private_record_access(record, current_user)
+
+    filename = safe_name
 
     # 保存knowledge_group_id用于后续更新计数
     knowledge_group_id = record.get("knowledge_group_id")
@@ -914,13 +1027,22 @@ async def delete_document(
 async def batch_download_documents(
     payload: BatchDocumentRequest,
     library_type: Optional[str] = Query("public", description="库类型: public 或 private"),
+    current_user: Optional[User] = Depends(get_optional_user),
 ) -> StreamingResponse:
+    lib_type = library_type or "public"
+    if lib_type == "private" and not current_user:
+        raise HTTPException(status_code=401, detail="访问私人库需要登录")
+
     filenames = list(payload.normalized)
     if not filenames:
         raise HTTPException(status_code=400, detail="请提供至少一个文件名")
 
-    metadata = load_metadata(library_type)
-    records, missing = resolve_document_records(metadata, filenames, library_type or "public")
+    metadata = load_metadata(lib_type)
+    records, missing = resolve_document_records(metadata, filenames, lib_type)
+
+    if lib_type == "private":
+        for record in records:
+            _assert_private_record_access(record, current_user)
 
     if missing:
         raise HTTPException(status_code=404, detail=f"以下文件不存在或无法访问: {', '.join(missing)}")
@@ -954,14 +1076,14 @@ async def batch_delete_documents(
     - 公共库：需要管理员权限
     - 私人库：需要登录
     """
-    # 权限检查
-    if library_type == "public":
-        if not current_user or current_user.role != "admin":
+    lib_type = library_type or "public"
+    if lib_type == "public":
+        if not current_user or current_user.role != UserRole.ADMIN:
             raise HTTPException(
                 status_code=403,
                 detail="只有管理员可以删除公共库文档"
             )
-    elif library_type == "private":
+    elif lib_type == "private":
         if not current_user:
             raise HTTPException(
                 status_code=401,
@@ -972,7 +1094,14 @@ async def batch_delete_documents(
     if not filenames:
         raise HTTPException(status_code=400, detail="请提供至少一个文件名")
 
-    metadata = load_metadata(library_type)
+    metadata = load_metadata(lib_type)
+    # 原子性权限预检查：先校验所有目标记录归属，再执行任何删除操作
+    if lib_type == "private":
+        for filename in filenames:
+            record = metadata.get(filename)
+            if record:
+                _assert_private_record_access(record, current_user)
+
     deleted: List[str] = []
     missing: List[str] = []
     affected_groups: set = set()  # 记录受影响的知识组ID

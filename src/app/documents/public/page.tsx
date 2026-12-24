@@ -616,11 +616,8 @@ export default function DocumentsPage() {
       setIsBuildingIndex(true);
 
       // 公共库构建索引
-      const response = await fetch('/api/v1/chat/build-merged-index', {
+      const response = await apiFetch('/api/v1/chat/build-merged-index', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
         body: JSON.stringify({
           library_type: "public"
         }),
@@ -639,7 +636,7 @@ export default function DocumentsPage() {
       // 轮询任务状态
       const pollInterval = setInterval(async () => {
         try {
-          const statusResponse = await fetch(`/api/v1/chat/build-merged-index/${taskId}`);
+          const statusResponse = await apiFetch(`/api/v1/chat/build-merged-index/${taskId}`);
           if (!statusResponse.ok) {
             throw new Error('查询状态失败');
           }
@@ -689,11 +686,8 @@ export default function DocumentsPage() {
       const timeoutId = setTimeout(() => controller.abort(), 300000); // 5分钟 = 300000ms
 
       try {
-        const response = await fetch('/api/v1/chat/load-index', {
+        const response = await apiFetch('/api/v1/chat/load-index', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
           body: JSON.stringify({
             library_type: "public"
           }),

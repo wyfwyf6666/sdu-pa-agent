@@ -1,8 +1,10 @@
+import ast
 import asyncio
 import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,106 @@ class Message:
 
 class DataAnalysisService:
     """数据分析模式：校验知识组、生成可运行代码、执行并回传结果。支持多轮对话。"""
+
+    MAX_CODE_LENGTH = 50000
+    EXECUTION_TIMEOUT_SECONDS = 120
+    BLOCKED_PYTHON_MODULES = {
+        "os", "sys", "subprocess", "shutil", "socket", "http", "urllib",
+        "requests", "httpx", "aiohttp", "ftplib", "smtplib", "telnetlib",
+        "xmlrpc", "ctypes", "cffi", "importlib", "runpy", "builtins",
+        "pickle", "shelve", "marshal", "multiprocessing", "threading",
+        "concurrent", "signal", "pty", "fcntl", "resource", "pwd", "grp",
+        "webbrowser", "pathlib", "tempfile", "glob", "code", "codeop",
+        "inspect", "gc", "venv", "pip", "ensurepip", "ssl", "asyncio",
+    }
+    BLOCKED_PYTHON_CALLS = {
+        "eval", "exec", "compile", "__import__", "getattr", "setattr",
+        "delattr", "globals", "locals", "vars", "breakpoint", "input",
+        "memoryview",
+    }
+    BLOCKED_DUNDER_ATTRS = {
+        "__subclasses__", "__bases__", "__mro__", "__builtins__",
+        "__globals__", "__code__", "__class__", "__dict__", "__import__",
+        "__loader__", "__spec__", "__getattribute__",
+    }
+    BLOCKED_PYTHON_METHODS = {
+        "system", "popen", "spawn", "execv", "execl", "rmtree", "unlink", "remove",
+    }
+    BLOCKED_R_PATTERNS = [
+        re.compile(r"\b(system|system2|shell|pipe|unlink|eval|parse)\s*\(", re.IGNORECASE),
+        re.compile(r"\bSys\.(getenv|setenv|which)\b", re.IGNORECASE),
+        re.compile(r"\b(download\.file|socketConnection|file\.remove|file\.rename|file\.copy)\s*\(", re.IGNORECASE),
+        re.compile(r"\burl\s*\(", re.IGNORECASE),
+        re.compile(r"\.\.[/\\]"),
+    ]
+
+    @classmethod
+    def _validate_python_code(cls, code: str) -> None:
+        if len(code) > cls.MAX_CODE_LENGTH:
+            raise ValueError(f"安全校验未通过：代码长度超过上限（{cls.MAX_CODE_LENGTH} 字符）")
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as exc:
+            raise ValueError(f"代码语法错误：{exc}") from exc
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = alias.name.split(".")[0]
+                    if root_mod in cls.BLOCKED_PYTHON_MODULES:
+                        raise ValueError(f"安全校验未通过：禁止导入模块 '{root_mod}'")
+            elif isinstance(node, ast.ImportFrom):
+                root_mod = (node.module or "").split(".")[0]
+                if root_mod in cls.BLOCKED_PYTHON_MODULES:
+                    raise ValueError(f"安全校验未通过：禁止导入模块 '{root_mod}'")
+            elif isinstance(node, ast.Attribute):
+                if node.attr in cls.BLOCKED_DUNDER_ATTRS:
+                    raise ValueError(f"安全校验未通过：禁止访问危险属性 '{node.attr}'")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    func_name = node.func.id
+                    if func_name in cls.BLOCKED_PYTHON_CALLS:
+                        raise ValueError(f"安全校验未通过：禁止调用函数 '{func_name}'")
+                    if func_name == "open" and node.args:
+                        first_arg = node.args[0]
+                        if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                            target = first_arg.value
+                            if (
+                                ".." in target
+                                or target.startswith("/")
+                                or target.startswith("\\")
+                                or re.match(r"^[a-zA-Z]:", target)
+                            ):
+                                raise ValueError("安全校验未通过：open() 仅允许访问当前知识组目录内的相对路径文件")
+                elif isinstance(node.func, ast.Attribute):
+                    if node.func.attr in cls.BLOCKED_PYTHON_METHODS:
+                        raise ValueError(f"安全校验未通过：禁止调用危险方法 '{node.func.attr}'")
+
+    @classmethod
+    def _validate_r_code(cls, code: str) -> None:
+        if len(code) > cls.MAX_CODE_LENGTH:
+            raise ValueError(f"安全校验未通过：代码长度超过上限（{cls.MAX_CODE_LENGTH} 字符）")
+        for pattern in cls.BLOCKED_R_PATTERNS:
+            if pattern.search(code):
+                raise ValueError(f"安全校验未通过：检测到受限的 R 函数或路径模式 ({pattern.pattern})")
+
+    @staticmethod
+    def _build_safe_env() -> Dict[str, str]:
+        """构建白名单最小环境变量，避免向子进程泄露 API Key / JWT 密钥。"""
+        if platform.system() == "Windows":
+            allowlist = {
+                "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP", "PATHEXT",
+                "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+                "LOCALAPPDATA", "APPDATA", "USERPROFILE", "PATH", "LANG", "LC_ALL",
+            }
+        else:
+            allowlist = {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ"}
+
+        safe_env = {k: v for k, v in os.environ.items() if k.upper() in allowlist or k in allowlist}
+        safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        safe_env["PYTHONIOENCODING"] = "utf-8"
+        safe_env["MPLBACKEND"] = "Agg"
+        return safe_env
 
     def __init__(self) -> None:
         self.default_client: AsyncOpenAI = chat_service.cloud_client
@@ -234,6 +336,7 @@ class DataAnalysisService:
                 "  plt.rcParams['axes.unicode_minus'] = False\n"
                 "  ```\n"
                 "- 路径请直接使用文件名或相对路径，假设当前工作目录即为数据文件所在目录。\n"
+                "- 安全限制：禁止导入 os、sys、subprocess、socket、requests、pathlib 等系统或网络模块，直接使用当前目录相对文件名读取数据。\n"
                 "- 确保输出通过print/console展示核心结果摘要。"
             )
 
@@ -325,6 +428,15 @@ class DataAnalysisService:
         workdir: Path,
         cancel_tokens: Iterable[Optional[str]],
     ) -> Dict[str, Any]:
+        exec_enabled = os.getenv("ENABLE_DATA_ANALYSIS_EXECUTION", "true").strip().lower()
+        if exec_enabled not in {"1", "true", "yes"}:
+            raise ValueError("当前服务已禁用代码执行功能")
+
+        if language == "python":
+            self._validate_python_code(code)
+        else:
+            self._validate_r_code(code)
+
         workdir.mkdir(parents=True, exist_ok=True)
 
         # 记录运行前的图片文件及其修改时间（用于检测新生成或更新的图片）
@@ -356,23 +468,12 @@ class DataAnalysisService:
                 raise ValueError("当前环境未安装R/Rscript，无法运行R代码。")
             cmd = [rscript, tmp_file.name]
 
+        safe_env = self._build_safe_env()
+
         try:
             # Windows 系统上使用同步subprocess，避免asyncio事件循环问题
-            import platform
             if platform.system() == "Windows":
-                # 在 Windows 上使用同步方式执行
-                import subprocess
-
                 await cancellation_service.raise_if_cancelled(*cancel_tokens)
-
-                # 创建干净的环境变量，避免继承可能导致问题的变量
-                clean_env = os.environ.copy()
-                # 移除所有可能导致 multiprocessing 和模块导入问题的环境变量
-                for key in ['PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONHOME', '__PYVENV_LAUNCHER__']:
-                    clean_env.pop(key, None)
-
-                # 确保子进程不会尝试导入主模块
-                clean_env['PYTHONDONTWRITEBYTECODE'] = '1'
 
                 # 使用 run_in_executor 在线程池中运行同步subprocess
                 loop = asyncio.get_event_loop()
@@ -383,8 +484,8 @@ class DataAnalysisService:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         cwd=str(workdir),
-                        timeout=300,  # 5分钟超时
-                        env=clean_env,
+                        timeout=self.EXECUTION_TIMEOUT_SECONDS,
+                        env=safe_env,
                         creationflags=subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0,
                         # 完全分离进程，避免继承父进程状态
                         close_fds=False,  # Windows 上必须为 False
@@ -426,18 +527,32 @@ class DataAnalysisService:
                     "generated_images": generated_images,
                 }
             else:
-                # 非Windows系统使用异步方式
+                # 非Windows系统使用异步方式，并强制使用白名单环境变量与超时
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(workdir),
+                    env=safe_env,
                 )
 
                 try:
-                    stdout, stderr = await cancellation_service.wait_or_cancel(process.communicate(), cancel_tokens)
+                    stdout, stderr = await cancellation_service.wait_or_cancel(
+                        asyncio.wait_for(
+                            process.communicate(),
+                            timeout=self.EXECUTION_TIMEOUT_SECONDS,
+                        ),
+                        cancel_tokens,
+                    )
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+                    raise ValueError(
+                        f"代码执行超时（超过{self.EXECUTION_TIMEOUT_SECONDS}秒），请优化代码或减少数据量"
+                    )
                 except OperationCancelledError:
                     process.kill()
+                    await process.wait()
                     raise
 
                 # 解码并过滤stderr
@@ -466,7 +581,9 @@ class DataAnalysisService:
                     "generated_images": generated_images,
                 }
         except subprocess.TimeoutExpired:
-            raise ValueError("代码执行超时（超过5分钟），请优化代码或减少数据量")
+            raise ValueError(
+                f"代码执行超时（超过{self.EXECUTION_TIMEOUT_SECONDS}秒），请优化代码或减少数据量"
+            )
         except Exception as exc:
             logger.error(f"执行脚本异常: {exc}", exc_info=True)
             raise

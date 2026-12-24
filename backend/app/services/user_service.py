@@ -1,6 +1,8 @@
 # backend/app/services/user_service.py
 
 import json
+import os
+import secrets
 import uuid
 from pathlib import Path
 from typing import Optional, List, Dict
@@ -35,18 +37,30 @@ class UserService:
         has_admin = any(u.get("role") == UserRole.ADMIN for u in users.values())
 
         if not has_admin:
-            # 创建默认管理员账号
+            admin_username = os.getenv("DEFAULT_ADMIN_USERNAME", "admin").strip() or "admin"
+            admin_password = os.getenv("DEFAULT_ADMIN_PASSWORD", "").strip()
+            generated = False
+            if not admin_password:
+                admin_password = secrets.token_urlsafe(12)
+                generated = True
+
             admin = User(
                 user_id=str(uuid.uuid4()),
-                username="admin",
-                password_hash=self.hash_password("admin123"),
+                username=admin_username,
+                password_hash=self.hash_password(admin_password),
                 role=UserRole.ADMIN,
                 created_time=datetime.now(),
                 is_active=True
             )
             users[admin.user_id] = admin.dict()
             self._save_users(users)
-            print(f"默认管理员账号已创建: username=admin, password=admin123")
+            if generated:
+                print(
+                    f"[SECURITY] 已创建初始管理员账号: username={admin_username}, "
+                    f"password={admin_password}（请立即修改密码或在 .env 中配置 DEFAULT_ADMIN_PASSWORD）"
+                )
+            else:
+                print(f"[SECURITY] 已使用环境变量配置创建初始管理员账号: username={admin_username}")
 
     def _load_users(self) -> Dict:
         """加载用户数据"""

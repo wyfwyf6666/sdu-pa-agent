@@ -137,11 +137,6 @@ export default function LoginPage() {
             </Link>
           </div>
         </div>
-
-        <div className="mt-4 text-center text-xs text-gray-500">
-          <p>默认管理员账号：admin / admin123</p>
-          <p>默认用户账号：kevin / 123456</p>
-        </div>
       </div>
     </div>
   )

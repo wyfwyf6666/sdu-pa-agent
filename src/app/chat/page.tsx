@@ -656,6 +656,90 @@ const INITIAL_ASSISTANT_MESSAGE: Message = {
   content: '您好！我是山大公管智能体，由山东大学政治学与公共管理学院开发，专注于公共管理学科的教学与科研辅助。\n\n**我目前支持以下功能：**\n\n| 功能模块 | 说明 |\n|---------|------|\n| 📚 智能对话 | 公管学科概念解析、理论讲解、政策分析 |\n| 🔍 知识库检索 | 基于163+篇学术文献的RAG增强回答 |\n| 🌐 联网搜索 | 实时网络信息检索与整合 |\n| 📝 深度研究 | 多步骤自主研究，含任务分解与迭代精炼 |\n| 📊 数据分析 | Python/R代码生成与沙盒执行 |\n| 🎤 语音交互 | 语音输入与语音播报 |\n\n请问有什么可以帮您的？',
 };
 
+function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) }
+  if (typeof window !== 'undefined') {
+    const token = localStorage.getItem('token')
+    if (token && !headers['Authorization']) {
+      headers['Authorization'] = `Bearer ${token}`
+    }
+  }
+  return headers
+}
+
+function AuthenticatedAnalysisImage({
+  groupId,
+  filename,
+  size,
+}: {
+  groupId: string
+  filename: string
+  size: number
+}) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    let createdUrl: string | null = null
+    const url = `/api/v1/chat/image-preview/${encodeURIComponent(groupId)}/${encodeURIComponent(filename)}`
+
+    fetch(url, { headers: getAuthHeaders() })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return res.blob()
+      })
+      .then((blob) => {
+        if (!active) return
+        createdUrl = URL.createObjectURL(blob)
+        setObjectUrl(createdUrl)
+        setFailed(false)
+      })
+      .catch((err) => {
+        console.error('图片加载失败:', url, err)
+        if (active) setFailed(true)
+      })
+
+    return () => {
+      active = false
+      if (createdUrl) URL.revokeObjectURL(createdUrl)
+    }
+  }, [groupId, filename])
+
+  return (
+    <div className="rounded-lg border border-gray-200 bg-white p-2 space-y-2">
+      <div className="text-xs text-gray-600 font-medium truncate" title={filename}>
+        {filename}
+      </div>
+      <div className="relative bg-gray-50 rounded overflow-hidden min-h-[120px] flex items-center justify-center">
+        {failed ? (
+          <span className="text-xs text-gray-400">加载失败</span>
+        ) : objectUrl ? (
+          <img
+            src={objectUrl}
+            alt={filename}
+            className="w-full h-auto max-h-96 object-contain"
+          />
+        ) : (
+          <span className="text-xs text-gray-400">加载中...</span>
+        )}
+      </div>
+      <div className="flex items-center justify-between text-[11px] text-gray-500">
+        <span>{(size / 1024).toFixed(1)} KB</span>
+        {objectUrl && (
+          <a
+            href={objectUrl}
+            download={filename}
+            className="text-blue-600 hover:text-blue-700 hover:underline"
+          >
+            下载
+          </a>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function ChatPage() {
   const [message, setMessage] = useState('')
   const [messages, setMessages] = useState<Message[]>([INITIAL_ASSISTANT_MESSAGE])
@@ -669,12 +753,14 @@ export default function ChatPage() {
     title: string
     content: string
     filename?: string
+    library_type?: string
   }>({
     open: false,
     loading: false,
     title: '',
     content: '',
     filename: undefined,
+    library_type: undefined,
   })
   const [modelSource, setModelSource] = useState<ModelSource>('cloud')
   const [cloudPreset, setCloudPreset] = useState<CloudPresetKey>(DEFAULT_PRESET)
@@ -686,11 +772,20 @@ export default function ChatPage() {
   })
   const [cloudConfigLoaded, setCloudConfigLoaded] = useState(false)
   const [envApiConfig, setEnvApiConfig] = useState<{
-    openai_api_key: string;
-    openai_base_url: string;
-    dashscope_api_key: string;
-    dashscope_base_url: string;
+    has_openai_key: boolean;
+    has_dashscope_key: boolean;
+    has_gpt_key?: boolean;
+    openai_base_url_configured?: boolean;
+    dashscope_base_url_configured?: boolean;
   } | null>(null)
+
+  const hasServerKeyForPreset = (preset: CloudPresetKey, envCfg = envApiConfig): boolean => {
+    if (!envCfg) return false
+    if (preset === 'qwen') return Boolean(envCfg.has_dashscope_key)
+    if (preset === 'gpt') return Boolean(envCfg.has_gpt_key || envCfg.has_openai_key)
+    if (preset === 'custom') return false
+    return Boolean(envCfg.has_openai_key)
+  }
   const [showApiKey, setShowApiKey] = useState(false)
   const [showBaseUrl, setShowBaseUrl] = useState(false)
   const [maxIterations, setMaxIterations] = useState<number>(3)
@@ -832,57 +927,24 @@ export default function ChatPage() {
   useEffect(() => {
     if (typeof window === 'undefined') return
 
-    // 首先尝试从后端加载环境变量配置
     const loadEnvConfig = async () => {
       try {
         const response = await fetch('/api/v1/chat/env-config')
         if (response.ok) {
           const envConfig = await response.json()
-
-          // 保存环境变量配置到状态
           setEnvApiConfig(envConfig)
-
-          // 如果后端有配置，优先使用后端的配置
-          if (envConfig.openai_api_key || envConfig.dashscope_api_key) {
-            // 根据当前预设选择对应的配置
-            let apiKey = ''
-            let baseUrl = ''
-
-            if (cloudPreset === 'qwen' && envConfig.dashscope_api_key) {
-              apiKey = envConfig.dashscope_api_key
-              baseUrl = envConfig.dashscope_base_url || CLOUD_MODEL_PRESETS['qwen'].baseUrl
-            } else if (cloudPreset === 'deepseek' && envConfig.openai_api_key) {
-              apiKey = envConfig.openai_api_key
-              baseUrl = envConfig.openai_base_url || CLOUD_MODEL_PRESETS['deepseek'].baseUrl
-            } else if (envConfig.openai_api_key) {
-              apiKey = envConfig.openai_api_key
-              baseUrl = envConfig.openai_base_url || CLOUD_MODEL_PRESETS[DEFAULT_PRESET].baseUrl
-            }
-
-            if (apiKey) {
-              setCloudConfig({
-                apiKey: apiKey,
-                baseUrl: baseUrl,
-                generalModel: CLOUD_MODEL_PRESETS[DEFAULT_PRESET].general,
-                reasoningModel: CLOUD_MODEL_PRESETS[DEFAULT_PRESET].reasoning,
-              })
-              console.log('已从环境变量加载API配置')
-              setCloudConfigLoaded(true)
-              return
-            }
-          }
         }
       } catch (error) {
-        console.warn('从后端加载环境变量配置失败：', error)
+        console.warn('获取服务端API配置状态失败：', error)
       }
 
-      // 如果后端没有配置，尝试从 localStorage 加载
+      // 仅从 localStorage 恢复非敏感配置，绝不读取或持久化明文 API KEY
       try {
         const stored = window.localStorage.getItem('chat_cloud_config')
         if (stored) {
           const parsed = JSON.parse(stored) as Partial<CloudConfigState>
           setCloudConfig({
-            apiKey: parsed.apiKey || '',
+            apiKey: '',
             baseUrl: parsed.baseUrl || CLOUD_MODEL_PRESETS[DEFAULT_PRESET].baseUrl,
             generalModel: parsed.generalModel || CLOUD_MODEL_PRESETS[DEFAULT_PRESET].general,
             reasoningModel:
@@ -902,11 +964,19 @@ export default function ChatPage() {
   useEffect(() => {
     if (!cloudConfigLoaded || typeof window === 'undefined') return
     try {
-      window.localStorage.setItem('chat_cloud_config', JSON.stringify(cloudConfig))
+      // 仅持久化非敏感字段，自动清除历史版本可能写入的 apiKey
+      window.localStorage.setItem(
+        'chat_cloud_config',
+        JSON.stringify({
+          baseUrl: cloudConfig.baseUrl,
+          generalModel: cloudConfig.generalModel,
+          reasoningModel: cloudConfig.reasoningModel,
+        })
+      )
     } catch (error) {
       console.warn('保存云端配置失败：', error)
     }
-  }, [cloudConfig, cloudConfigLoaded])
+  }, [cloudConfig.baseUrl, cloudConfig.generalModel, cloudConfig.reasoningModel, cloudConfigLoaded])
 
   // RAG scope localStorage persistence - restore
   useEffect(() => {
@@ -1033,34 +1103,12 @@ export default function ChatPage() {
     const preset = CLOUD_MODEL_PRESETS[value]
     setLlmType(value)
 
-    // 根据预设选择对应的环境变量配置
-    let apiKey = ''
-    let baseUrl = preset.baseUrl
-
-    if (envApiConfig) {
-      if (value === 'qwen' && envApiConfig.dashscope_api_key) {
-        apiKey = envApiConfig.dashscope_api_key
-        baseUrl = envApiConfig.dashscope_base_url || preset.baseUrl
-      } else if (value === 'deepseek' && envApiConfig.openai_api_key) {
-        apiKey = envApiConfig.openai_api_key
-        baseUrl = envApiConfig.openai_base_url || preset.baseUrl
-      } else if (envApiConfig.openai_api_key) {
-        apiKey = envApiConfig.openai_api_key
-        baseUrl = envApiConfig.openai_base_url || preset.baseUrl
-      }
-    }
-
     setCloudConfig((prev) => ({
       ...prev,
-      apiKey: apiKey || prev.apiKey, // 如果没有环境变量配置，保留原有的apiKey
-      baseUrl: baseUrl,
+      baseUrl: preset.baseUrl,
       generalModel: preset.general,
       reasoningModel: preset.reasoning,
     }))
-
-    if (apiKey) {
-      console.log(`已自动加载 ${value} 预设的环境变量配置`)
-    }
   }
 
   useEffect(() => {
@@ -1133,7 +1181,9 @@ export default function ChatPage() {
 
     const fetchProgress = async () => {
       try {
-        const res = await fetch(`/api/v1/chat/progress/${progressId}`);
+        const res = await fetch(`/api/v1/chat/progress/${progressId}`, {
+          headers: getAuthHeaders(),
+        });
         if (!res.ok) {
           if (res.status !== 404) {
             throw new Error(await res.text());
@@ -1488,9 +1538,9 @@ export default function ChatPage() {
     try {
       const response = await fetch('/api/v1/chat/approve-plan', {
         method: 'POST',
-        headers: {
+        headers: getAuthHeaders({
           'Content-Type': 'application/json',
-        },
+        }),
         body: JSON.stringify({
           progress_id: pendingProgressId,
           revised_plan: editingPlan,
@@ -1530,12 +1580,13 @@ export default function ChatPage() {
     const baseUrl = cloudConfig.baseUrl.trim();
     const generalModel = cloudConfig.generalModel.trim();
     const reasoningModel = cloudConfig.reasoningModel.trim();
+    const serverHasKey = hasServerKeyForPreset(cloudPreset);
 
-    if (!apiKey) {
+    if (!apiKey && !serverHasKey) {
       toast.error('请先填写云端模型的 API KEY');
       return false;
     }
-    if (!baseUrl) {
+    if (!baseUrl && !serverHasKey) {
       toast.error('请先填写 Base URL');
       return false;
     }
@@ -1651,11 +1702,12 @@ export default function ChatPage() {
         const trimmedBaseUrl = cloudConfig.baseUrl.trim();
         const trimmedGeneral = cloudConfig.generalModel.trim();
         const trimmedReasoning = cloudConfig.reasoningModel.trim();
+        const sendCustomEndpoint = Boolean(trimmedApiKey) || cloudPreset === 'custom';
 
         payload.cloud_config = {
           preset: cloudPreset,
           api_key: trimmedApiKey || undefined,
-          base_url: trimmedBaseUrl || undefined,
+          base_url: sendCustomEndpoint ? trimmedBaseUrl || undefined : undefined,
           general_model: trimmedGeneral || undefined,
           reasoning_model: trimmedReasoning || undefined,
           max_iterations: maxIterations || undefined,
@@ -1687,9 +1739,9 @@ export default function ChatPage() {
 
       const response = await fetch('/api/v1/chat', {
         method: 'POST',
-        headers: {
+        headers: getAuthHeaders({
           'Content-Type': 'application/json',
-        },
+        }),
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
@@ -1797,9 +1849,9 @@ export default function ChatPage() {
       try {
         await fetch('/api/v1/chat/cancel', {
           method: 'POST',
-          headers: {
+          headers: getAuthHeaders({
             'Content-Type': 'application/json',
-          },
+          }),
           body: JSON.stringify(payload),
         });
       } catch (error) {
@@ -1873,10 +1925,12 @@ export default function ChatPage() {
       }
 
       if (isCloudModel) {
+        const trimmedApiKey = cloudConfig.apiKey.trim();
+        const sendCustomEndpoint = Boolean(trimmedApiKey) || cloudPreset === 'custom';
         payload.cloud_config = {
           preset: cloudPreset,
-          api_key: cloudConfig.apiKey.trim() || undefined,
-          base_url: cloudConfig.baseUrl.trim() || undefined,
+          api_key: trimmedApiKey || undefined,
+          base_url: sendCustomEndpoint ? cloudConfig.baseUrl.trim() || undefined : undefined,
           general_model: cloudConfig.generalModel.trim() || undefined,
           reasoning_model: cloudConfig.reasoningModel.trim() || undefined,
         }
@@ -1884,7 +1938,7 @@ export default function ChatPage() {
 
       const response = await fetch('/api/v1/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       })
 
@@ -1935,6 +1989,7 @@ export default function ChatPage() {
     try {
       const response = await fetch('/api/v1/chat/clear-history', {
         method: 'POST',
+        headers: getAuthHeaders(),
       });
 
       if (!response.ok) {
@@ -2024,14 +2079,34 @@ export default function ChatPage() {
     }
   };
 
-  const handleReferenceDownload = (reference: MessageReference) => {
+  const handleReferenceDownload = async (reference: MessageReference) => {
     if (!reference.filename) {
       toast.error('该参考资料暂无关联的文件');
       return;
     }
-    // 构建URL时添加library_type参数
     const libraryType = reference.library_type || 'public';
     const url = `/api/v1/documents/${encodeURIComponent(reference.filename)}/download?library_type=${libraryType}`;
+    if (libraryType === 'private') {
+      try {
+        const res = await fetch(url, { headers: getAuthHeaders() });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `下载失败 (HTTP ${res.status})`);
+        }
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = reference.filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(blobUrl);
+      } catch (err) {
+        toast.error((err as Error).message || '下载原文件失败');
+      }
+      return;
+    }
     window.open(url, '_blank');
   };
 
@@ -2041,17 +2116,18 @@ export default function ChatPage() {
       return;
     }
 
+    const libraryType = reference.library_type || 'public';
     setReferencePreview({
       open: true,
       loading: true,
       title: reference.title || reference.filename,
       content: '',
       filename: reference.filename,
+      library_type: libraryType,
     });
 
     try {
       // 添加library_type参数，使用长超时（3分钟）用于大文档预览
-      const libraryType = reference.library_type || 'public';
       const response = await fetchWithTimeout(
         `/api/v1/documents/${encodeURIComponent(reference.filename)}/preview?max_chars=1500&library_type=${libraryType}`,
         {},
@@ -2075,6 +2151,7 @@ export default function ChatPage() {
         title: '',
         content: '',
         filename: undefined,
+        library_type: undefined,
       });
     }
   };
@@ -2086,6 +2163,7 @@ export default function ChatPage() {
       title: '',
       content: '',
       filename: undefined,
+      library_type: undefined,
     });
   };
 
@@ -2216,7 +2294,11 @@ export default function ChatPage() {
                                   onChange={(e) =>
                                     setCloudConfig((prev) => ({ ...prev, apiKey: e.target.value }))
                                   }
-                                  placeholder="请输入云端 API KEY"
+                                  placeholder={
+                                    hasServerKeyForPreset(cloudPreset)
+                                      ? '已配置服务端默认密钥（如需覆盖可填写自定义 API KEY）'
+                                      : '请输入云端 API KEY'
+                                  }
                                   className="flex-1 rounded-lg border border-gray-200 px-3 py-2 text-sm bg-white/60 focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
                                 <button
@@ -2522,40 +2604,14 @@ export default function ChatPage() {
                                       <span>生成的图表 ({msg.analysis.run_result.generated_images.length})</span>
                                     </div>
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                      {msg.analysis.run_result.generated_images.map((image, imgIdx) => {
-                                        // 添加时间戳参数防止浏览器缓存
-                                        const timestamp = Date.now();
-                                        const imageUrl = `/api/v1/chat/image-preview/${groupId}/${encodeURIComponent(image.filename)}?t=${timestamp}`;
-                                        console.log('构建图片URL:', imageUrl);
-                                        return (
-                                          <div key={`image-${imgIdx}`} className="rounded-lg border border-gray-200 bg-white p-2 space-y-2">
-                                            <div className="text-xs text-gray-600 font-medium truncate" title={image.filename}>
-                                              {image.filename}
-                                            </div>
-                                            <div className="relative bg-gray-50 rounded overflow-hidden">
-                                              <img
-                                                src={imageUrl}
-                                                alt={image.filename}
-                                                className="w-full h-auto max-h-96 object-contain"
-                                                onError={(e) => {
-                                                  console.error('图片加载失败:', imageUrl);
-                                                  (e.target as HTMLImageElement).src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text x="50%" y="50%" text-anchor="middle" fill="gray">加载失败</text></svg>';
-                                                }}
-                                              />
-                                            </div>
-                                            <div className="flex items-center justify-between text-[11px] text-gray-500">
-                                              <span>{(image.size / 1024).toFixed(1)} KB</span>
-                                              <a
-                                                href={imageUrl}
-                                                download={image.filename}
-                                                className="text-blue-600 hover:text-blue-700 hover:underline"
-                                              >
-                                                下载
-                                              </a>
-                                            </div>
-                                          </div>
-                                        );
-                                      })}
+                                      {msg.analysis.run_result.generated_images.map((image, imgIdx) => (
+                                        <AuthenticatedAnalysisImage
+                                          key={`image-${imgIdx}-${image.filename}`}
+                                          groupId={groupId}
+                                          filename={image.filename}
+                                          size={image.size}
+                                        />
+                                      ))}
                                     </div>
                                   </div>
                                 );
@@ -3573,6 +3629,7 @@ export default function ChatPage() {
                       title: referencePreview.title,
                       content: referencePreview.content,
                       filename: referencePreview.filename,
+                      library_type: referencePreview.library_type,
                     })
                   }
                   className="rounded-lg bg-blue-500 px-4 py-2 text-sm text-white hover:bg-blue-600"

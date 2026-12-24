@@ -3,10 +3,12 @@ from typing import Any, Dict, List, Literal, Optional
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from backend.app.dependencies.auth import get_current_user, get_optional_user
+from backend.app.models.user import User, UserRole
 from backend.app.services.chat import chat_service
 from backend.app.services.deep_research import deep_research_service
 from backend.app.services.progress import progress_service
@@ -14,6 +16,7 @@ from backend.app.services.search import search_service
 from backend.app.services.cancellation import cancellation_service, OperationCancelledError
 from backend.app.services.document import document_service
 from backend.app.services.data_analysis import data_analysis_service
+from backend.app.services.knowledge_group import knowledge_group_service
 
 router = APIRouter()
 
@@ -68,7 +71,10 @@ class ApprovePlanRequest(BaseModel):
 
 
 @router.post("/chat")
-async def chat(request: ChatRequest):
+async def chat(
+    request: ChatRequest,
+    current_user: Optional[User] = Depends(get_optional_user),
+):
     """
     聊天接口，支持上下文对话、RAG、联网搜索和本地模型
     """
@@ -79,16 +85,48 @@ async def chat(request: ChatRequest):
     await cancellation_service.register(request_token)
 
     try:
-        # search_results = None
-        # if request.enable_web_search:
-        #     # 调用搜索服务获取搜索结果
-        #     search_results = await search_service.search(request.message)
-
         # 获取聊天回复
         mode = (request.mode or "basic").lower()
         cloud_config = (
             request.cloud_config.model_dump(exclude_none=True) if request.cloud_config else None
         )
+
+        effective_group_ids: Optional[List[str]] = request.knowledge_group_ids
+
+        if mode == "data_analysis":
+            if not current_user:
+                raise HTTPException(status_code=401, detail="使用数据分析模式需要先登录")
+            # 数据分析模式仅关注文件本身，不启用RAG或向量索引
+            analysis_group_id = (
+                request.analysis_knowledge_group_id
+                or (request.knowledge_group_ids[0] if request.knowledge_group_ids else None)
+            )
+            if not analysis_group_id:
+                raise HTTPException(status_code=400, detail="数据分析模式需要指定私人知识组")
+            if not knowledge_group_service.check_group_access(
+                analysis_group_id, current_user.user_id, current_user.role.value
+            ):
+                raise HTTPException(status_code=403, detail="无权访问该知识组")
+        else:
+            if request.library_type == "private" or request.knowledge_group_ids:
+                if not current_user:
+                    raise HTTPException(status_code=401, detail="检索私人知识库需要先登录")
+                if request.knowledge_group_ids:
+                    for gid in request.knowledge_group_ids:
+                        if not knowledge_group_service.check_group_access(
+                            gid, current_user.user_id, current_user.role.value
+                        ):
+                            raise HTTPException(status_code=403, detail="无权访问所选知识组")
+                elif request.library_type == "private":
+                    if current_user.role != UserRole.ADMIN:
+                        effective_group_ids = [
+                            g["id"]
+                            for g in knowledge_group_service.list_groups(
+                                current_user.user_id, current_user.role.value
+                            )
+                        ]
+                    else:
+                        effective_group_ids = None
 
         if mode == "deep_research":
             progress_token = request.progress_id or str(uuid.uuid4())
@@ -103,17 +141,12 @@ async def chat(request: ChatRequest):
                 cloud_config=cloud_config,
                 max_iterations=request.max_iterations,
                 library_type=request.library_type,
-                knowledge_group_ids=request.knowledge_group_ids,
+                knowledge_group_ids=effective_group_ids,
                 enable_web_search=request.enable_web_search,
                 enable_rag=request.enable_rag,
             )
             result.setdefault("meta", {})["progress_id"] = progress_token
         elif mode == "data_analysis":
-            # 数据分析模式仅关注文件本身，不启用RAG或向量索引
-            analysis_group_id = (
-                request.analysis_knowledge_group_id
-                or (request.knowledge_group_ids[0] if request.knowledge_group_ids else None)
-            )
             result = await data_analysis_service.handle_request(
                 instruction=request.message,
                 language=request.analysis_language,
@@ -134,11 +167,13 @@ async def chat(request: ChatRequest):
                 cancel_tokens=[request_token],
                 cloud_config=cloud_config,
                 library_type=request.library_type,
-                knowledge_group_ids=request.knowledge_group_ids,
+                knowledge_group_ids=effective_group_ids,
             )
 
         result.setdefault("meta", {})["request_id"] = request_token
         return result
+    except HTTPException:
+        raise
     except OperationCancelledError as exc:
         if progress_token:
             progress_service.cancel_progress(progress_token)
@@ -232,51 +267,74 @@ async def clear_chat_history():
 @router.get("/chat/env-config")
 async def get_env_config():
     """
-    获取环境变量中的API配置
+    返回服务端环境变量 API 配置状态（布尔标识），不暴露任何明文密钥。
     """
     import os
-    try:
-        return {
-            "openai_api_key": os.getenv("OPENAI_API_KEY", ""),
-            "openai_base_url": os.getenv("OPENAI_BASE_URL", ""),
-            "dashscope_api_key": os.getenv("DASHSCOPE_API_KEY", ""),
-            "dashscope_base_url": os.getenv("DASHSCOPE_BASE_URL", ""),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return {
+        "has_openai_key": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "has_dashscope_key": bool(os.getenv("DASHSCOPE_API_KEY", "").strip()),
+        "has_gpt_key": bool(os.getenv("GPT_API_KEY", "").strip()),
+        "openai_base_url_configured": bool(os.getenv("OPENAI_BASE_URL", "").strip()),
+        "dashscope_base_url_configured": bool(os.getenv("DASHSCOPE_BASE_URL", "").strip()),
+    }
 
 
 @router.get("/chat/image-preview/{knowledge_group_id}/{filename}")
-async def get_image_preview(knowledge_group_id: str, filename: str):
+async def get_image_preview(
+    knowledge_group_id: str,
+    filename: str,
+    current_user: User = Depends(get_current_user),
+):
     """
     获取数据分析生成的图片预览
     """
     try:
-        from backend.app.services.knowledge_group import knowledge_group_service
+        from pathlib import Path
+
+        if not knowledge_group_service.check_group_access(
+            knowledge_group_id, current_user.user_id, current_user.role.value
+        ):
+            raise HTTPException(status_code=403, detail="无权访问该知识组")
 
         # 获取知识组信息
         group = knowledge_group_service.get_group(knowledge_group_id)
         if not group:
             raise HTTPException(status_code=404, detail="知识组不存在")
 
-        # 构建图片路径
-        from pathlib import Path
-        import os
+        normalized_name = filename.replace("\\", "/")
+        safe_name = Path(normalized_name).name
+        allowed_image_suffixes = {".png", ".jpg", ".jpeg", ".svg", ".gif"}
+        if (
+            not safe_name
+            or safe_name in {".", ".."}
+            or safe_name != normalized_name
+            or Path(safe_name).suffix.lower() not in allowed_image_suffixes
+        ):
+            raise HTTPException(status_code=400, detail="非法的图片文件名")
 
-        image_path = Path(group["storage_path"]) / filename
+        storage_root = Path(group["storage_path"]).resolve()
+        image_path = (storage_root / safe_name).resolve()
 
-        # 安全检查：确保文件在知识组目录内
-        if not str(image_path.resolve()).startswith(str(Path(group["storage_path"]).resolve())):
+        # 安全检查：确保文件严格位于知识组目录内
+        if not image_path.is_relative_to(storage_root):
             raise HTTPException(status_code=403, detail="无权访问此文件")
 
-        if not image_path.exists():
+        if not image_path.exists() or not image_path.is_file():
             raise HTTPException(status_code=404, detail="图片不存在")
 
-        # 返回图片文件
+        suffix = image_path.suffix.lower()
+        media_type_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+        }
+
         return FileResponse(
             path=str(image_path),
-            media_type=f"image/{image_path.suffix[1:]}",
-            filename=filename
+            media_type=media_type_map.get(suffix, "application/octet-stream"),
+            filename=safe_name
         )
     except HTTPException:
         raise
@@ -319,7 +377,10 @@ def _build_index_sync(task_id: str, library_type: str, knowledge_group_id: Optio
 
 
 @router.post("/chat/build-merged-index")
-async def build_merged_index(request: BuildMergedIndexRequest):
+async def build_merged_index(
+    request: BuildMergedIndexRequest,
+    current_user: Optional[User] = Depends(get_optional_user),
+):
     """
     异步构建合并索引，立即返回任务ID，用于加速RAG检索
     """
@@ -327,12 +388,22 @@ async def build_merged_index(request: BuildMergedIndexRequest):
         library_type = request.library_type or "public"
         knowledge_group_id = request.knowledge_group_id
 
-        # 验证私人库必须提供knowledge_group_id
-        if library_type == "private" and not knowledge_group_id:
-            raise HTTPException(
-                status_code=400,
-                detail="私人库必须指定knowledge_group_id"
-            )
+        # 权限校验
+        if library_type == "private":
+            if not current_user:
+                raise HTTPException(status_code=401, detail="访问私人库需要登录")
+            if not knowledge_group_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="私人库必须指定knowledge_group_id"
+                )
+            if not knowledge_group_service.check_group_access(
+                knowledge_group_id, current_user.user_id, current_user.role.value
+            ):
+                raise HTTPException(status_code=403, detail="无权操作该知识组")
+        else:
+            if not current_user or current_user.role != UserRole.ADMIN:
+                raise HTTPException(status_code=403, detail="只有管理员可以构建公共库索引")
 
         # 生成任务ID
         task_id = str(uuid.uuid4())
@@ -372,7 +443,10 @@ async def get_build_index_status(task_id: str):
 
 
 @router.post("/chat/load-index")
-async def load_index_to_cache(request: BuildMergedIndexRequest):
+async def load_index_to_cache(
+    request: BuildMergedIndexRequest,
+    current_user: Optional[User] = Depends(get_optional_user),
+):
     """
     将索引文件加载到内存缓存中，用于预热缓存
     """
@@ -380,12 +454,19 @@ async def load_index_to_cache(request: BuildMergedIndexRequest):
         library_type = request.library_type or "public"
         knowledge_group_id = request.knowledge_group_id
 
-        # 验证私人库必须提供knowledge_group_id
-        if library_type == "private" and not knowledge_group_id:
-            raise HTTPException(
-                status_code=400,
-                detail="私人库必须指定knowledge_group_id"
-            )
+        # 权限校验
+        if library_type == "private":
+            if not current_user:
+                raise HTTPException(status_code=401, detail="访问私人库需要登录")
+            if not knowledge_group_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="私人库必须指定knowledge_group_id"
+                )
+            if not knowledge_group_service.check_group_access(
+                knowledge_group_id, current_user.user_id, current_user.role.value
+            ):
+                raise HTTPException(status_code=403, detail="无权访问该知识组")
 
         # 触发一次空检索来加载索引到缓存
         # 使用一个随机查询，触发缓存加载

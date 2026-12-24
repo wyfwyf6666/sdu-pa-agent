@@ -23,6 +23,8 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 @router.get("", response_model=List[Document])
 async def list_documents():
     """列出所有文档（前端页面用来渲染列表）"""
+    if not DATA_DIR.exists():
+        return []
     docs = []
     for fname in os.listdir(DATA_DIR):
         fpath = DATA_DIR / fname
@@ -43,9 +45,16 @@ async def download_document(
 ):
     """
     下载指定文件（查询参数方式，支持中文/空格/引号）。
-    先确认文件存在，再记录到历史，最后返回 FileResponse。
     """
-    file_path = DATA_DIR / filename
+    normalized = filename.replace("\\", "/")
+    safe_name = Path(normalized).name
+    if not safe_name or safe_name in {".", ".."} or safe_name != normalized:
+        raise HTTPException(status_code=400, detail="非法文件名")
+
+    data_root = DATA_DIR.resolve()
+    file_path = (data_root / safe_name).resolve()
+    if not file_path.is_relative_to(data_root):
+        raise HTTPException(status_code=403, detail="无权访问该路径")
 
     # 1. 先检查文件是否存在
     if not file_path.is_file():
@@ -55,5 +64,5 @@ async def download_document(
     return FileResponse(
         path=str(file_path),
         media_type="application/octet-stream",
-        filename=filename
+        filename=safe_name
     )
