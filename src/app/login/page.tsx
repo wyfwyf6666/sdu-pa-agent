@@ -13,12 +13,17 @@ export default function LoginPage() {
   const router = useRouter()
   const { refreshAuth, isAuthenticated, user } = useAuth()
 
-  // 如果已登录，重定向到首页
+  // 如果已登录（且本地确实存在 token），重定向到首页；否则刷新 AuthContext 避免脏状态循环跳转
   useEffect(() => {
+    const hasToken = typeof window !== 'undefined' && !!localStorage.getItem('token')
     if (isAuthenticated && user) {
-      router.push('/')
+      if (hasToken) {
+        router.push('/')
+      } else {
+        refreshAuth()
+      }
     }
-  }, [isAuthenticated, user, router])
+  }, [isAuthenticated, user, router, refreshAuth])
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()

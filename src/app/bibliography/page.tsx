@@ -6,6 +6,7 @@ import { UploadOutlined, SearchOutlined, DeleteOutlined, DatabaseOutlined } from
 import MainLayout from "@/components/layout/MainLayout"
 import ContentLayout from "@/components/layout/ContentLayout"
 import { isAuthenticated } from "@/lib/api"
+import { useAuth } from "@/contexts/AuthContext"
 import { useRouter } from "next/navigation"
 
 const { Title, Text } = Typography
@@ -13,6 +14,7 @@ const API = "/api/v1"
 
 export default function BibliographyPage() {
   const router = useRouter()
+  const { refreshAuth } = useAuth()
   const [file, setFile] = useState<File | null>(null)
   const [sourceName, setSourceName] = useState("CNKI")
   const [batches, setBatches] = useState<any[]>([])
@@ -22,16 +24,28 @@ export default function BibliographyPage() {
   const [totalRecords, setTotalRecords] = useState(0)
 
   useEffect(() => {
-    if (typeof window !== "undefined" && !isAuthenticated()) { router.push("/login"); return }
+    if (typeof window !== "undefined" && !isAuthenticated()) {
+      localStorage.removeItem("user")
+      refreshAuth()
+      router.replace("/login")
+      return
+    }
     loadData()
   }, [])
 
   const api = useCallback(async (url: string, opts?: RequestInit) => {
     const t = localStorage.getItem("token")
     const r = await fetch(url, { ...opts, headers: { ...opts?.headers, ...(t ? { Authorization: `Bearer ${t}` } : {}) } })
-    if (r.status === 401) { localStorage.removeItem("token"); router.push("/login"); throw new Error("未登录") }
+    if (r.status === 401) {
+      localStorage.removeItem("token")
+      localStorage.removeItem("user")
+      refreshAuth()
+      message.warning("登录已过期，请重新登录")
+      router.replace("/login")
+      throw new Error("未登录")
+    }
     return r
-  }, [router])
+  }, [router, refreshAuth])
 
   const safeJson = async (r: Response) => {
     const text = await r.text()
